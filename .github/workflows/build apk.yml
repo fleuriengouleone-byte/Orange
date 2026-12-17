@@ -330,4 +330,121 @@ jobs:
           if [ -n "$P12_B64" ] && [ -n "$PROV_APP_B64" ] && [ -n "$PROV_EXT_B64" ] && [ -n "$TEAM_ID" ]; then
             echo "=== IPA SIGNÉ (certificat Apple Developer) ==="
             KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
-            KEYCHAIN_PASS=
+            KEYCHAIN_PASS="$(openssl rand -hex 16)"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+            echo "$P12_B64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH"
+
+            mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+            echo "$PROV_APP_B64" | base64 --decode > "$RUNNER_TEMP/app.mobileprovision"
+            echo "$PROV_EXT_B64" | base64 --decode > "$RUNNER_TEMP/ext.mobileprovision"
+            security cms -D -i "$RUNNER_TEMP/app.mobileprovision" > "$RUNNER_TEMP/app.plist"
+            security cms -D -i "$RUNNER_TEMP/ext.mobileprovision" > "$RUNNER_TEMP/ext.plist"
+
+            APP_UUID=$(/usr/libexec/PlistBuddy -c "Print UUID" "$RUNNER_TEMP/app.plist")
+            EXT_UUID=$(/usr/libexec/PlistBuddy -c "Print UUID" "$RUNNER_TEMP/ext.plist")
+            APP_NAME=$(/usr/libexec/PlistBuddy -c "Print Name" "$RUNNER_TEMP/app.plist")
+            EXT_NAME=$(/usr/libexec/PlistBuddy -c "Print Name" "$RUNNER_TEMP/ext.plist")
+            SIGN_ID=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+
+            cp "$RUNNER_TEMP/app.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$APP_UUID.mobileprovision"
+            cp "$RUNNER_TEMP/ext.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$EXT_UUID.mobileprovision"
+
+            python3 - "$TEAM_ID" "$SIGN_ID" "$APP_NAME" "$EXT_NAME" <<'PY'
+          import sys, pathlib
+          team_id, sign_id, app_name, ext_name = sys.argv[1:5]
+          p = pathlib.Path("project.yml")
+          txt = p.read_text()
+          def block(spec):
+              return (f"        DEVELOPMENT_TEAM: {team_id}\n"
+                      f"        CODE_SIGN_STYLE: Manual\n"
+                      f"        CODE_SIGN_IDENTITY: \"{sign_id}\"\n"
+                      f"        PROVISIONING_PROFILE_SPECIFIER: \"{spec}\"\n")
+          ext_line = "        PRODUCT_BUNDLE_IDENTIFIER: com.youngboy.vpn.PacketTunnelExtension\n"
+          app_line = "        PRODUCT_BUNDLE_IDENTIFIER: com.youngboy.vpn\n"
+          txt = txt.replace(ext_line, ext_line + block(ext_name))
+          txt = txt.replace(app_line, app_line + block(app_name))
+          p.write_text(txt)
+          PY
+
+            generate_project
+
+            xcodebuild archive \
+              -project "$XCPROJ" \
+              -scheme "$SCHEME" \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination "generic/platform=iOS" \
+              -archivePath "$RUNNER_TEMP/App.xcarchive"
+
+            cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>$EXPORT_METHOD</string>
+            <key>teamID</key>
+            <string>$TEAM_ID</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>com.youngboy.vpn</key>
+              <string>$APP_UUID</string>
+              <key>com.youngboy.vpn.PacketTunnelExtension</key>
+              <string>$EXT_UUID</string>
+            </dict>
+          </dict>
+          </plist>
+          EOF
+
+            xcodebuild -exportArchive \
+              -archivePath "$RUNNER_TEMP/App.xcarchive" \
+              -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+              -exportPath "$OUT"
+
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          else
+            echo "=== Secrets Apple absents : IPA NON SIGNÉ ==="
+            generate_project
+            LOG="$RUNNER_TEMP/xcbuild.log"
+            xcodebuild build \
+              -project "$XCPROJ" \
+              -scheme "$SCHEME" \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination "generic/platform=iOS" \
+              -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGN_ENTITLEMENTS="" > "$LOG" 2>&1 || {
+                echo "===== ERREURS DE COMPILATION ====="
+                grep -E "error:" "$LOG" | sort -u | head -n 40
+                tail -n 60 "$LOG"
+                exit 1
+              }
+              
+            APP_PATH="$(find "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos" -maxdepth 2 -name '*.app' -type d | head -n 1 || true)"
+            if [ -z "$APP_PATH" ]; then
+              echo "::error::.app introuvable après compilation"
+              exit 1
+            fi
+            mkdir -p "$RUNNER_TEMP/Payload"
+            cp -R "$APP_PATH" "$RUNNER_TEMP/Payload/"
+            (cd "$RUNNER_TEMP" && zip -qry "$OUT/YoungBoyVPN-unsigned.ipa" Payload)
+          fi
+          ls -lh "$OUT"
+
+      - name: Upload iOS IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: youngboy-vpn-ios-ipa
+          path: dist-ipa/*.ipa
+          retention-days: 30
