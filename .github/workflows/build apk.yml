@@ -1,0 +1,333 @@
+name: Build YoungBoy VPN (Android APK & iOS IPA)
+
+# Place le fichier .zip (ex: youngboy-engine-fixed_8-2.zip) à la racine du dépôt,
+# puis push, ou lance le workflow à la main (Actions > Run workflow).
+# Le workflow dézippe l'archive, détecte seul les projets Android et iOS,
+# compile les 6 moteurs natifs Android (OVPN, SlowDNS, Xray, Hysteria2, hev-socks5-tunnel, ybfdpass)
+# puis génère les APK Android (.apk) et IPA iOS (.ipa).
+
+on:
+  workflow_dispatch:
+    inputs:
+      api_url:
+        description: "URL HTTPS de votre serveur YoungBoy Engine (ex: https://mon-app.onrender.com)"
+        required: false
+        default: ""
+      zip_path:
+        description: "Chemin du ZIP dans le dépôt (vide = auto-détection du premier .zip)"
+        required: false
+        default: ""
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - "**.zip"
+      - "mobile/**"
+      - ".github/workflows/build-mobile.yml"
+
+env:
+  PLACEHOLDER_URL: "https://votre-serveur.example.com"
+  YBVPN_API_URL: ${{ github.event.inputs.api_url || vars.YBVPN_API_URL || 'https://votre-serveur.example.com' }}
+  ZIP_INPUT: ${{ github.event.inputs.zip_path }}
+
+jobs:
+  build-android:
+    name: Build Android (.apk)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Dézipper et détecter le projet Android
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP="$ZIP_INPUT"
+          if [ -z "$ZIP" ] && [ ! -f "mobile/android/settings.gradle.kts" ] && [ ! -f "mobile/android/settings.gradle" ]; then
+            ZIP="$(find . -maxdepth 4 -iname '*.zip' -not -path './.git/*' -not -path './_src/*' | sort | head -n 1 || true)"
+          fi
+          if [ -n "$ZIP" ] && [ -f "$ZIP" ]; then
+            echo "ZIP trouvé : $ZIP"
+            mkdir -p _src
+            unzip -q -o "$ZIP" -d _src || python3 -m zipfile -e "$ZIP" _src
+            ROOT="_src"
+          else
+            echo "Utilisation directe des sources du dépôt (sans ZIP)"
+            ROOT="."
+          fi
+
+          FIND_ARGS=(-not -path '*/__MACOSX/*' -not -path '*/node_modules/*' -not -path '*/.git/*')
+          SETTINGS="$(find "$ROOT" \( -name settings.gradle -o -name settings.gradle.kts \) "${FIND_ARGS[@]}" | grep -i android | head -n 1 || true)"
+          if [ -z "$SETTINGS" ]; then
+            SETTINGS="$(find "$ROOT" \( -name settings.gradle -o -name settings.gradle.kts \) "${FIND_ARGS[@]}" | head -n 1 || true)"
+          fi
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::Aucun projet Android (settings.gradle / settings.gradle.kts) trouvé"
+            find "$ROOT" -maxdepth 4 -not -path '*/.git/*' | head -n 100
+            exit 1
+          fi
+          ANDROID_DIR="$(cd "$(dirname "$SETTINGS")" && pwd)"
+          echo "ANDROID_DIR=$ANDROID_DIR" >> "$GITHUB_ENV"
+          echo "Projet Android détecté : $ANDROID_DIR"
+
+      - name: Injecter l'URL du serveur YoungBoy Engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$YBVPN_API_URL" ] && [ "$YBVPN_API_URL" != "$PLACEHOLDER_URL" ]; then
+            python3 - "$ANDROID_DIR" "$PLACEHOLDER_URL" "$YBVPN_API_URL" <<'PY'
+          import os, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          old, new = sys.argv[2], sys.argv[3]
+          skip = {"build", ".gradle", ".git", "node_modules"}
+          for p in root.rglob("*"):
+              if any(part in skip for part in p.parts) or not p.is_file():
+                  continue
+              if p.suffix.lower() not in {".kt", ".kts", ".java", ".xml", ".json", ".properties", ".gradle"}:
+                  continue
+              txt = p.read_text(encoding="utf-8", errors="ignore")
+              if old in txt:
+                  p.write_text(txt.replace(old, new), encoding="utf-8")
+                  print(f"URL injectée dans : {p}")
+          PY
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Go 1.24 (SlowDNS / Xray / Hysteria2)
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      # Le SDK Android est déjà préinstallé sur ubuntu-latest (ANDROID_HOME).
+      # On évite android-actions/setup-android@v3 qui échoue sur le paquet obsolète 'tools'.
+      - name: Install Android SDK 35, Build Tools, CMake & NDK
+        shell: bash
+        run: |
+          set +o pipefail
+          SDKM="$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$SDKM" ]; then SDKM="$(command -v sdkmanager)"; fi
+          echo "sdkmanager : $SDKM"
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          set -euo pipefail
+          "$SDKM" "platforms;android-35" "build-tools;35.0.0" "platform-tools" "cmake;3.22.1" "ndk;26.1.10909125"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.1.10909125" >> "$GITHUB_ENV"
+
+      - name: Install Native Build Tools (OpenSSL / OpenVPN)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool pkg-config perl curl git python3 unzip
+
+      - name: Compile Native VPN Engines (OVPN, SlowDNS, Xray, Hysteria2, hev-socks5-tunnel)
+        shell: bash
+        run: |
+          set -euo pipefail
+          NATIVE_SCRIPT="$ANDROID_DIR/native/build_native_engines.sh"
+          PATCH_PY="$ANDROID_DIR/native/patch_openvpn_android.py"
+          if [ ! -f "$NATIVE_SCRIPT" ]; then
+            echo "::error::Script natif introuvable : $NATIVE_SCRIPT"
+            exit 1
+          fi
+          python3 - "$NATIVE_SCRIPT" "$PATCH_PY" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          txt = p.read_text(encoding="utf-8")
+          txt = txt.replace(
+              'git clone --depth 1 https://www.bamsoftware.com/git/dnstt.git "$DNSTT_DIR"',
+              'rm -rf "$DNSTT_DIR"; git clone https://www.bamsoftware.com/git/dnstt.git "$DNSTT_DIR"'
+          )
+          txt = txt.replace(
+              './Configure "$openssl_target" -D__ANDROID_API__=$API_LEVEL --prefix="$ssl_prefix" no-shared no-tests',
+              'unset CC CXX AR RANLIB STRIP LD; ./Configure "$openssl_target" -D__ANDROID_API__=$API_LEVEL --prefix="$ssl_prefix" --libdir=lib no-shared no-tests'
+          )
+          txt = txt.replace('-ldflags="-s -w"', '-ldflags="-s -w -checklinkname=0"')
+          if "HAVE_LIBCAPNG" not in txt and "./configure \\" in txt:
+              ovpn_fix = (
+                  r'''    python3 -c 'import pathlib,re,sys; f=pathlib.Path(sys.argv[1]); t=f.read_text(); t=re.sub(r"as_fn_error \$\? .libcap-ng package not found[^\n]*","echo libcap-ng_skipped >&2",t); t=re.sub(r"OPTIONAL_LIBCAPNG_CFLAGS=[^\n]*","OPTIONAL_LIBCAPNG_CFLAGS=",t); t=re.sub(r"OPTIONAL_LIBCAPNG_LIBS=[^\n]*","OPTIONAL_LIBCAPNG_LIBS=",t); t=t.replace("#define HAVE_LIBCAPNG 1","/* HAVE_LIBCAPNG disabled */"); f.write_text(t)' "$ovpn_dir/configure"'''
+                  + "\n    ./configure \\"
+              )
+              txt = txt.replace("    ./configure \\", ovpn_fix, 1)
+          p.write_text(txt, encoding="utf-8")
+
+          pp = pathlib.Path(sys.argv[2])
+          if pp.is_file():
+              ptxt = pp.read_text(encoding="utf-8")
+              ptxt = ptxt.replace(
+                  "int mtu = tt->options.tun_mtu > 0 ? tt->options.tun_mtu : 1400;",
+                  "int mtu = 1400;"
+              )
+              pp.write_text(ptxt, encoding="utf-8")
+          PY
+          chmod +x "$NATIVE_SCRIPT"
+          bash "$NATIVE_SCRIPT"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+          gradle-home-cache-cleanup: true
+
+      - name: Règles R8 (ignorer les annotations errorprone de Tink)
+        shell: bash
+        working-directory: ${{ env.ANDROID_DIR }}
+        run: |
+          set -euo pipefail
+          PRO="app/proguard-rules.pro"
+          touch "$PRO"
+          cat >> "$PRO" <<'EOF'
+
+          # Ajouté par le CI : annotations de compilation uniquement (Tink)
+          -dontwarn com.google.errorprone.annotations.**
+          -dontwarn javax.annotation.**
+          -dontwarn com.google.crypto.tink.**
+          EOF
+          echo "--- $PRO ---"; cat "$PRO"
+          echo "--- référence dans gradle ---"
+          grep -n "proguard" app/build.gradle* || echo "ATTENTION : aucun proguard référencé dans app/build.gradle"
+
+      - name: Build Debug/Release APK (sans tests)
+        shell: bash
+        working-directory: ${{ env.ANDROID_DIR }}
+        run: |
+          set -euo pipefail
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew --no-daemon assembleDebug assembleRelease
+          else
+            gradle --no-daemon assembleDebug assembleRelease
+          fi
+
+      - name: Sign Release APK (signature YoungBoy persistante)
+        shell: bash
+        working-directory: ${{ env.ANDROID_DIR }}
+        env:
+          KEYSTORE_B64: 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
+          KEYSTORE_PASS: YBvpn_2026_Jorel!9qR4
+          KEY_ALIAS: jorel
+          KEY_PASS: YBvpn_2026_Jorel!9qR4
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/dist-apk"
+          mkdir -p "$OUT"
+
+          DEBUG_APK="$(find . -path '*build/outputs/apk/debug/*.apk' | head -n 1 || true)"
+          RELEASE_APK="$(find . -path '*build/outputs/apk/release/*.apk' | head -n 1 || true)"
+          [ -n "$DEBUG_APK" ] && cp "$DEBUG_APK" "$OUT/YoungBoyVPN-debug.apk"
+          if [ -z "$RELEASE_APK" ]; then
+            echo "::error::APK release introuvable"
+            exit 1
+          fi
+
+          echo "$KEYSTORE_B64" | base64 --decode > release.keystore
+          BT="$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)"
+          "$BT/zipalign" -f -p 4 "$RELEASE_APK" "$OUT/aligned.apk"
+          "$BT/apksigner" sign \
+            --ks release.keystore \
+            --ks-pass "pass:$KEYSTORE_PASS" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out "$OUT/YoungBoyVPN-release.apk" \
+            "$OUT/aligned.apk"
+          "$BT/apksigner" verify --verbose "$OUT/YoungBoyVPN-release.apk"
+          rm -f "$OUT/aligned.apk" release.keystore
+          ls -lh "$OUT"
+
+      - name: Upload Android APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: youngboy-vpn-android-apk
+          path: dist-apk/*.apk
+          retention-days: 30
+
+  build-ios:
+    name: Build iOS (.ipa)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Dézipper et détecter le projet iOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP="$ZIP_INPUT"
+          if [ -z "$ZIP" ] && [ ! -f "mobile/ios/project.yml" ]; then
+            ZIP="$(find . -maxdepth 4 -iname '*.zip' -not -path './.git/*' -not -path './_src/*' | sort | head -n 1 || true)"
+          fi
+          if [ -n "$ZIP" ] && [ -f "$ZIP" ]; then
+            echo "ZIP trouvé : $ZIP"
+            mkdir -p _src
+            unzip -q -o "$ZIP" -d _src || ditto -x -k "$ZIP" _src || python3 -m zipfile -e "$ZIP" _src
+            ROOT="_src"
+          else
+            echo "Utilisation directe des sources du dépôt (sans ZIP)"
+            ROOT="."
+          fi
+
+          FIND_ARGS=(-not -path '*/__MACOSX/*' -not -path '*/node_modules/*' -not -path '*/.git/*')
+          YML="$(find "$ROOT" -name project.yml "${FIND_ARGS[@]}" | grep -i ios | head -n 1 || true)"
+          if [ -z "$YML" ]; then
+            YML="$(find "$ROOT" -name project.yml "${FIND_ARGS[@]}" | head -n 1 || true)"
+          fi
+          if [ -z "$YML" ]; then
+            echo "::error::Aucun project.yml (XcodeGen) trouvé"
+            find "$ROOT" -maxdepth 4 -not -path '*/.git/*' | head -n 100
+            exit 1
+          fi
+          IOS_DIR="$(cd "$(dirname "$YML")" && pwd)"
+          echo "IOS_DIR=$IOS_DIR" >> "$GITHUB_ENV"
+          echo "Projet iOS détecté : $IOS_DIR"
+
+      - name: Injecter l'URL du serveur YoungBoy Engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$YBVPN_API_URL" ] && [ "$YBVPN_API_URL" != "$PLACEHOLDER_URL" ]; then
+            python3 - "$IOS_DIR" "$PLACEHOLDER_URL" "$YBVPN_API_URL" <<'PY'
+          import pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          old, new = sys.argv[2], sys.argv[3]
+          for p in root.rglob("*"):
+              if not p.is_file() or p.suffix.lower() not in {".swift", ".plist", ".yml", ".entitlements"}:
+                  continue
+              txt = p.read_text(encoding="utf-8", errors="ignore")
+              if old in txt:
+                  p.write_text(txt.replace(old, new), encoding="utf-8")
+                  print(f"URL injectée dans : {p}")
+          PY
+          fi
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build IPA (signé si secrets Apple, sinon non signé)
+        shell: bash
+        working-directory: ${{ env.IOS_DIR }}
+        env:
+          P12_B64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          P12_PASS: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          PROV_APP_B64: ${{ secrets.APPLE_PROVISIONING_APP_BASE64 }}
+          PROV_EXT_B64: ${{ secrets.APPLE_PROVISIONING_EXT_BASE64 }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          EXPORT_METHOD: ${{ vars.APPLE_EXPORT_METHOD || 'ad-hoc' }}
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/dist-ipa"
+          mkdir -p "$OUT"
+
+          generate_project() {
+            xcodegen generate
+            XCPROJ="$(ls -d *.xcodeproj | head -n 1)"
+            SCHEME="${XCPROJ%.xcodeproj}"
+            xcodebuild -resolvePackageDependencies -project "$XCPROJ" -scheme "$SCHEME"
+          }
+
+          if [ -n "$P12_B64" ] && [ -n "$PROV_APP_B64" ] && [ -n "$PROV_EXT_B64" ] && [ -n "$TEAM_ID" ]; then
+            echo "=== IPA SIGNÉ (certificat Apple Developer) ==="
+            KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+            KEYCHAIN_PASS=
