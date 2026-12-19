@@ -1,22 +1,39 @@
 name: Build YoungBoy VPN (Android APK & iOS IPA)
 
-# Place le fichier .zip (ex: youngboy-engine-fixed_8-2.zip) à la racine du dépôt,
+# Place le fichier .zip (ex: ybapp-kratos-modifie.zip) à la racine du dépôt,
 # puis push, ou lance le workflow à la main (Actions > Run workflow).
-# Le workflow dézippe l'archive, détecte seul les projets Android et iOS,
-# compile les 6 moteurs natifs Android (OVPN, SlowDNS, Xray, Hysteria2, hev-socks5-tunnel, ybfdpass)
-# puis génère les APK Android (.apk) et IPA iOS (.ipa).
+# Secrets GitHub recommandés (Settings > Secrets and variables > Actions) :
+#   - RELEASE_PUBLISH_TOKEN  (même valeur que dans AI Studio Secrets)
+#   - KEYSTORE_B64           (keystore release encodé en base64)
+#   - KEYSTORE_PASS
+#   - KEY_ALIAS
+#   - KEY_PASS
 
 on:
   workflow_dispatch:
     inputs:
       api_url:
-        description: "URL HTTPS de votre serveur YoungBoy Engine (ex: https://mon-app.onrender.com)"
+        description: "URL HTTPS de votre serveur Kratos WS"
         required: false
-        default: ""
+        default: "https://uuid-account-configurator-389781433920.europe-west2.run.app"
       zip_path:
         description: "Chemin du ZIP dans le dépôt (vide = auto-détection du premier .zip)"
         required: false
         default: ""
+      changelog:
+        description: "Notes de version affichées dans l'app"
+        required: false
+        default: ""
+      mandatory:
+        description: "Mise à jour obligatoire ?"
+        required: false
+        type: boolean
+        default: false
+      publish_apk:
+        description: "Publier automatiquement l'APK sur Kratos WS"
+        required: false
+        type: boolean
+        default: true
   push:
     branches:
       - main
@@ -28,8 +45,10 @@ on:
 
 env:
   PLACEHOLDER_URL: "https://votre-serveur.example.com"
-  YBVPN_API_URL: ${{ github.event.inputs.api_url || vars.YBVPN_API_URL || 'https://votre-serveur.example.com' }}
+  YBVPN_API_URL: ${{ github.event.inputs.api_url || vars.YBVPN_API_URL || 'https://uuid-account-configurator-389781433920.europe-west2.run.app' }}
   ZIP_INPUT: ${{ github.event.inputs.zip_path }}
+  RELEASE_CHANGELOG: ${{ github.event.inputs.changelog }}
+  RELEASE_MANDATORY: ${{ github.event.inputs.mandatory || 'false' }}
 
 jobs:
   build-android:
@@ -71,13 +90,35 @@ jobs:
           echo "ANDROID_DIR=$ANDROID_DIR" >> "$GITHUB_ENV"
           echo "Projet Android détecté : $ANDROID_DIR"
 
-      - name: Injecter l'URL du serveur YoungBoy Engine
+      - name: Calculer automatiquement versionCode et versionName
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_URL="${YBVPN_API_URL%/}"
+          REMOTE_VC=0
+          REMOTE_JSON="$(curl -fsS --max-time 15 "$BASE_URL/api/app/latest?platform=android&versionCode=0" || true)"
+          if [ -n "$REMOTE_JSON" ]; then
+            REMOTE_VC="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(int(d.get("versionCode") or 0))' "$REMOTE_JSON" 2>/dev/null || echo 0)"
+          fi
+          RUN_VC=$((212 + GITHUB_RUN_NUMBER))
+          NEXT_FROM_REMOTE=$((REMOTE_VC + 1))
+          if [ "$NEXT_FROM_REMOTE" -gt "$RUN_VC" ]; then
+            VC="$NEXT_FROM_REMOTE"
+          else
+            VC="$RUN_VC"
+          fi
+          VN="2.1.${GITHUB_RUN_NUMBER}"
+          echo "YBVPN_VERSION_CODE=$VC" >> "$GITHUB_ENV"
+          echo "YBVPN_VERSION_NAME=$VN" >> "$GITHUB_ENV"
+          echo "Version retenue : v$VN (build $VC, distant actuel: $REMOTE_VC)"
+
+      - name: Injecter l'URL du serveur Kratos WS
         shell: bash
         run: |
           set -euo pipefail
           if [ -n "$YBVPN_API_URL" ] && [ "$YBVPN_API_URL" != "$PLACEHOLDER_URL" ]; then
             python3 - "$ANDROID_DIR" "$PLACEHOLDER_URL" "$YBVPN_API_URL" <<'PY'
-          import os, pathlib, sys
+          import pathlib, sys
           root = pathlib.Path(sys.argv[1])
           old, new = sys.argv[2], sys.argv[3]
           skip = {"build", ".gradle", ".git", "node_modules"}
@@ -104,8 +145,6 @@ jobs:
         with:
           go-version: "1.24"
 
-      # Le SDK Android est déjà préinstallé sur ubuntu-latest (ANDROID_HOME).
-      # On évite android-actions/setup-android@v3 qui échoue sur le paquet obsolète 'tools'.
       - name: Install Android SDK 35, Build Tools, CMake & NDK
         shell: bash
         run: |
@@ -186,9 +225,6 @@ jobs:
           -dontwarn javax.annotation.**
           -dontwarn com.google.crypto.tink.**
           EOF
-          echo "--- $PRO ---"; cat "$PRO"
-          echo "--- référence dans gradle ---"
-          grep -n "proguard" app/build.gradle* || echo "ATTENTION : aucun proguard référencé dans app/build.gradle"
 
       - name: Build Debug/Release APK (sans tests)
         shell: bash
@@ -223,6 +259,11 @@ jobs:
             exit 1
           fi
 
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASS" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASS" ]; then
+            echo "::error::Secrets de signature manquants (KEYSTORE_B64, KEYSTORE_PASS, KEY_ALIAS, KEY_PASS)."
+            exit 1
+          fi
+
           echo "$KEYSTORE_B64" | base64 --decode > release.keystore
           BT="$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)"
           "$BT/zipalign" -f -p 4 "$RELEASE_APK" "$OUT/aligned.apk"
@@ -243,6 +284,37 @@ jobs:
           name: youngboy-vpn-android-apk
           path: dist-apk/*.apk
           retention-days: 30
+
+      - name: Publier l'APK signé sur Kratos WS (mise à jour in-app)
+        if: ${{ github.event_name == 'push' || github.event.inputs.publish_apk != 'false' }}
+        shell: bash
+        env:
+          PUBLISH_TOKEN: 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
+        run: |
+          set -euo pipefail
+          if [ -z "$PUBLISH_TOKEN" ]; then
+            echo "::error::Secret RELEASE_PUBLISH_TOKEN manquant dans GitHub Secrets. Ajoutez la même valeur que dans AI Studio Secrets."
+            exit 1
+          fi
+          APK_FILE="$GITHUB_WORKSPACE/dist-apk/YoungBoyVPN-release.apk"
+          if [ ! -f "$APK_FILE" ]; then
+            echo "::error::APK signé introuvable : $APK_FILE"
+            exit 1
+          fi
+          BASE_URL="${YBVPN_API_URL%/}"
+          MSG="${RELEASE_CHANGELOG:-Mise à jour automatique v${YBVPN_VERSION_NAME} (build ${YBVPN_VERSION_CODE})}"
+          ENCODED_MSG="$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))' "$MSG")"
+          echo "Publication de v${YBVPN_VERSION_NAME} (build ${YBVPN_VERSION_CODE}) vers $BASE_URL/api/app/publish ..."
+          RESPONSE="$(curl -sS --fail-with-body --max-time 300 --retry 2 --retry-delay 5 \
+            -X POST "$BASE_URL/api/app/publish" \
+            -H "Authorization: Bearer $PUBLISH_TOKEN" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            -H "X-App-Version-Code: $YBVPN_VERSION_CODE" \
+            -H "X-App-Version-Name: $YBVPN_VERSION_NAME" \
+            -H "X-App-Changelog: $ENCODED_MSG" \
+            -H "X-App-Mandatory: $RELEASE_MANDATORY" \
+            --data-binary "@$APK_FILE")"
+          echo "Publication réussie : $RESPONSE"
 
   build-ios:
     name: Build iOS (.ipa)
@@ -283,7 +355,7 @@ jobs:
           echo "IOS_DIR=$IOS_DIR" >> "$GITHUB_ENV"
           echo "Projet iOS détecté : $IOS_DIR"
 
-      - name: Injecter l'URL du serveur YoungBoy Engine
+      - name: Injecter l'URL du serveur Kratos WS
         shell: bash
         run: |
           set -euo pipefail
@@ -430,7 +502,7 @@ jobs:
                 tail -n 60 "$LOG"
                 exit 1
               }
-              
+
             APP_PATH="$(find "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos" -maxdepth 2 -name '*.app' -type d | head -n 1 || true)"
             if [ -z "$APP_PATH" ]; then
               echo "::error::.app introuvable après compilation"
