@@ -15,7 +15,11 @@ on:
       api_url:
         description: "URL HTTPS de votre serveur Kratos WS"
         required: false
-        default: "https://uuid-account-configurator-389781433920.europe-west2.run.app"
+        default: "https://uuid-account-configurator.ai.studio"
+      api_urls:
+        description: "TOUS vos serveurs, séparés par des virgules (ex: https://s1.exemple.com,https://s2.exemple.com). Vide = variable GitHub YBVPN_API_URLS"
+        required: false
+        default: ""
       zip_path:
         description: "Chemin du ZIP dans le dépôt (vide = auto-détection du premier .zip)"
         required: false
@@ -45,7 +49,9 @@ on:
 
 env:
   PLACEHOLDER_URL: "https://votre-serveur.example.com"
-  YBVPN_API_URL: ${{ github.event.inputs.api_url || vars.YBVPN_API_URL || 'https://uuid-account-configurator-389781433920.europe-west2.run.app' }}
+  YBVPN_API_URL: ${{ github.event.inputs.api_url || vars.YBVPN_API_URL || 'https://uuid-account-configurator.ai.studio' }}
+  # Liste de tous les serveurs (le serveur principal YBVPN_API_URL est toujours inclus).
+  YBVPN_API_URLS: ${{ github.event.inputs.api_urls || vars.YBVPN_API_URLS || '' }}
   ZIP_INPUT: ${{ github.event.inputs.zip_path }}
   RELEASE_CHANGELOG: ${{ github.event.inputs.changelog }}
   RELEASE_MANDATORY: ${{ github.event.inputs.mandatory || 'false' }}
@@ -94,12 +100,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          BASE_URL="${YBVPN_API_URL%/}"
           REMOTE_VC=0
-          REMOTE_JSON="$(curl -fsS --max-time 15 "$BASE_URL/api/app/latest?platform=android&versionCode=0" || true)"
-          if [ -n "$REMOTE_JSON" ]; then
-            REMOTE_VC="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(int(d.get("versionCode") or 0))' "$REMOTE_JSON" 2>/dev/null || echo 0)"
-          fi
+          ALL_URLS="$(printf '%s\n%s\n' "$YBVPN_API_URL" "$YBVPN_API_URLS" | tr ',; ' '\n\n\n' | sed 's#/*$##' | awk 'NF && !seen[$0]++')"
+          while IFS= read -r BASE_URL; do
+            [ -z "$BASE_URL" ] && continue
+            REMOTE_JSON="$(curl -fsS --max-time 15 "$BASE_URL/api/app/latest?platform=android&versionCode=0" || true)"
+            if [ -n "$REMOTE_JSON" ]; then
+              VC_TMP="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(int(d.get("versionCode") or 0))' "$REMOTE_JSON" 2>/dev/null || echo 0)"
+              if [ "$VC_TMP" -gt "$REMOTE_VC" ]; then REMOTE_VC="$VC_TMP"; fi
+            fi
+          done <<< "$ALL_URLS"
           RUN_VC=$((212 + GITHUB_RUN_NUMBER))
           NEXT_FROM_REMOTE=$((REMOTE_VC + 1))
           if [ "$NEXT_FROM_REMOTE" -gt "$RUN_VC" ]; then
@@ -289,11 +299,11 @@ jobs:
         if: ${{ github.event_name == 'push' || github.event.inputs.publish_apk != 'false' }}
         shell: bash
         env:
-          PUBLISH_TOKEN: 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
+          PUBLISH_TOKEN: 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
         run: |
           set -euo pipefail
           if [ -z "$PUBLISH_TOKEN" ]; then
-            echo "::error::Secret RELEASE_PUBLISH_TOKEN manquant dans GitHub Secrets. Ajoutez la même valeur que dans AI Studio Secrets."
+            echo "::error::Jeton de publication manquant (RELEASE_PUBLISH_TOKEN)."
             exit 1
           fi
           APK_FILE="$GITHUB_WORKSPACE/dist-apk/YoungBoyVPN-release.apk"
@@ -301,20 +311,79 @@ jobs:
             echo "::error::APK signé introuvable : $APK_FILE"
             exit 1
           fi
-          BASE_URL="${YBVPN_API_URL%/}"
-          MSG="${RELEASE_CHANGELOG:-Mise à jour automatique v${YBVPN_VERSION_NAME} (build ${YBVPN_VERSION_CODE})}"
-          ENCODED_MSG="$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))' "$MSG")"
-          echo "Publication de v${YBVPN_VERSION_NAME} (build ${YBVPN_VERSION_CODE}) vers $BASE_URL/api/app/publish ..."
-          RESPONSE="$(curl -sS --fail-with-body --max-time 300 --retry 2 --retry-delay 5 \
-            -X POST "$BASE_URL/api/app/publish" \
-            -H "Authorization: Bearer $PUBLISH_TOKEN" \
-            -H "Content-Type: application/vnd.android.package-archive" \
-            -H "X-App-Version-Code: $YBVPN_VERSION_CODE" \
-            -H "X-App-Version-Name: $YBVPN_VERSION_NAME" \
-            -H "X-App-Changelog: $ENCODED_MSG" \
-            -H "X-App-Mandatory: $RELEASE_MANDATORY" \
-            --data-binary "@$APK_FILE")"
-          echo "Publication réussie : $RESPONSE"
+
+          export TOTAL_BYTES="$(stat -c%s "$APK_FILE")"
+          export SHA256="$(sha256sum "$APK_FILE" | awk '{print $1}')"
+          export CHANGELOG_TXT="${RELEASE_CHANGELOG:-Mise à jour automatique v${YBVPN_VERSION_NAME} (build ${YBVPN_VERSION_CODE})}"
+          INIT_JSON="$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "versionCode": int(os.environ["YBVPN_VERSION_CODE"]),
+              "versionName": os.environ["YBVPN_VERSION_NAME"],
+              "changelog": os.environ["CHANGELOG_TXT"],
+              "mandatory": os.environ.get("RELEASE_MANDATORY", "false") == "true",
+              "totalBytes": int(os.environ["TOTAL_BYTES"]),
+              "sha256": os.environ["SHA256"],
+          }))
+          PY
+          )"
+
+          # Cloud Run refuse les requêtes > 32 Mo (erreur 413) : l'APK est envoyé en blocs de 4 Mo.
+          publish_one() {
+            local BASE="$1" RESP CODE BODY UPLOAD_ID DIR IDX TOTAL F
+            echo "Publication par blocs de 4 Mo : v${YBVPN_VERSION_NAME} (build ${YBVPN_VERSION_CODE}, ${TOTAL_BYTES} o) vers $BASE"
+
+            RESP="$(curl -sS --max-time 60 --retry 2 --retry-delay 3 -w $'\n%{http_code}' -X POST "$BASE/api/app/publish/init" \
+              -H "Content-Type: application/json" \
+              -H "X-Publish-Token: $PUBLISH_TOKEN" \
+              -d "$INIT_JSON")" || { echo "Erreur init : connexion impossible"; return 1; }
+            CODE="$(tail -n 1 <<<"$RESP")"; BODY="$(sed '$d' <<<"$RESP")"
+            if ! [[ "$CODE" =~ ^2 ]]; then echo "Erreur init (HTTP $CODE) : $BODY"; return 1; fi
+            UPLOAD_ID="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("uploadId",""))' <<<"$BODY" 2>/dev/null || true)"
+            if [ -z "$UPLOAD_ID" ]; then echo "Erreur : uploadId vide ($BODY)"; return 1; fi
+
+            DIR="$(mktemp -d)"
+            split -b 4194304 -d -a 5 "$APK_FILE" "$DIR/chunk_"
+            local FILES=("$DIR"/chunk_*)
+            TOTAL=${#FILES[@]}
+            IDX=0
+            for F in "${FILES[@]}"; do
+              echo "Envoi du bloc $((IDX + 1))/$TOTAL..."
+              RESP="$(curl -sS --max-time 180 --retry 4 --retry-delay 2 --retry-connrefused -w $'\n%{http_code}' -X POST "$BASE/api/app/publish/chunk" \
+                -H "Content-Type: application/octet-stream" \
+                -H "X-Publish-Token: $PUBLISH_TOKEN" \
+                -H "X-Upload-Id: $UPLOAD_ID" \
+                -H "X-Chunk-Index: $IDX" \
+                --data-binary "@$F")" || { echo "Erreur bloc $IDX : connexion impossible"; rm -rf "$DIR"; return 1; }
+              CODE="$(tail -n 1 <<<"$RESP")"; BODY="$(sed '$d' <<<"$RESP")"
+              if ! [[ "$CODE" =~ ^2 ]]; then echo "Erreur bloc $IDX (HTTP $CODE) : $BODY"; rm -rf "$DIR"; return 1; fi
+              IDX=$((IDX + 1))
+            done
+            rm -rf "$DIR"
+
+            RESP="$(curl -sS --max-time 120 --retry 2 --retry-delay 3 -w $'\n%{http_code}' -X POST "$BASE/api/app/publish/complete" \
+              -H "Content-Type: application/json" \
+              -H "X-Publish-Token: $PUBLISH_TOKEN" \
+              -d "{\"uploadId\":\"$UPLOAD_ID\"}")" || { echo "Erreur finalisation : connexion impossible"; return 1; }
+            CODE="$(tail -n 1 <<<"$RESP")"; BODY="$(sed '$d' <<<"$RESP")"
+            if ! [[ "$CODE" =~ ^2 ]]; then echo "Erreur finalisation (HTTP $CODE) : $BODY"; return 1; fi
+            echo "APK publié avec succès sur $BASE : $BODY"
+          }
+
+          ALL_URLS="$(printf '%s\n%s\n' "$YBVPN_API_URL" "$YBVPN_API_URLS" | tr ',; ' '\n\n\n' | sed 's#/*$##' | awk 'NF && !seen[$0]++')"
+          PRIMARY_FAILED=0
+          FIRST=1
+          while IFS= read -r BASE_URL; do
+            [ -z "$BASE_URL" ] && continue
+            if ! publish_one "$BASE_URL"; then
+              if [ "$FIRST" = "1" ]; then PRIMARY_FAILED=1; else echo "::warning::Publication échouée sur $BASE_URL (serveur secondaire)"; fi
+            fi
+            FIRST=0
+          done <<< "$ALL_URLS"
+          if [ "$PRIMARY_FAILED" = "1" ]; then
+            echo "::error::Publication échouée sur le serveur principal"
+            exit 1
+          fi
 
   build-ios:
     name: Build iOS (.ipa)
@@ -520,3 +589,4 @@ jobs:
           name: youngboy-vpn-ios-ipa
           path: dist-ipa/*.ipa
           retention-days: 30
+        
