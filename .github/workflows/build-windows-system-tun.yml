@@ -1,0 +1,303 @@
+name: Build YoungBoy VPN Windows (Standalone EXE + System TUN)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - '**/*.go'
+      - '*.zip'
+      - 'go.mod'
+      - 'go.sum'
+      - 'ui/**'
+      - 'winres/**'
+      - '.github/workflows/build-windows.yml'
+  workflow_dispatch:
+    inputs:
+      api_url:
+        description: "URL publique du serveur Kratos WS"
+        required: false
+        default: "https://ais-pre-siwmno3g4v5fucx3xlozt3-1012278710427.europe-west2.run.app"
+      version_name:
+        description: "Nom de version (ex. 2.0.1)"
+        required: false
+        default: ""
+      changelog:
+        description: "Notes de version"
+        required: false
+        default: ""
+      build_all_arches:
+        description: "Compiler aussi x86 et ARM64 (sinon x64 uniquement)"
+        required: false
+        default: "false"
+        type: choice
+        options: [ "false", "true" ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: youngboy-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  YBVPN_API_URL: ${{ github.event.inputs.api_url || vars.YBVPN_API_URL || 'https://ais-pre-siwmno3g4v5fucx3xlozt3-1012278710427.europe-west2.run.app' }}
+  XRAY_VERSION: "v26.11.9"
+
+jobs:
+  build-windows:
+    name: Build Standalone Single-File EXE (Xray + Wintun/tun2socks embedded)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sélectionner le ZIP à la racine et extraire le projet Go
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $repo = $env:GITHUB_WORKSPACE
+
+          # Le ZIP doit être placé directement à la racine du dépôt GitHub.
+          $zipFiles = @(Get-ChildItem -Path $repo -File -Filter "*.zip")
+          if ($zipFiles.Count -eq 0) {
+            throw "Aucun fichier ZIP trouvé à la racine du dépôt. Ajoute l'archive du projet à côté du dossier .github."
+          }
+          if ($zipFiles.Count -gt 1) {
+            $preferred = @($zipFiles | Where-Object { $_.Name -like "ybapp-windows-kratos-v2*.zip" })
+            if ($preferred.Count -eq 1) {
+              $zipFile = $preferred[0]
+            } else {
+              throw "Plusieurs ZIP sont présents à la racine. Garde un seul ZIP du projet ou nomme l'archive ybapp-windows-kratos-v2.zip."
+            }
+          } else {
+            $zipFile = $zipFiles[0]
+          }
+          Write-Host "Archive sélectionnée : $($zipFile.FullName)"
+
+          $extractDir = Join-Path $repo "_ybvpn_source"
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+          New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+          Expand-Archive -LiteralPath $zipFile.FullName -DestinationPath $extractDir -Force
+
+          $modules = @(Get-ChildItem -Path $extractDir -Filter "go.mod" -File -Recurse | Where-Object { $_.FullName -notmatch '[\\/]vendor[\\/]' } | Sort-Object { $_.FullName.Length })
+          if ($modules.Count -eq 0) {
+            throw "Le ZIP $($zipFile.Name) ne contient aucun go.mod. Vérifie le contenu de l'archive."
+          }
+          $projectDir = Split-Path -Parent $modules[0].FullName
+          "YB_PROJECT_DIR=$projectDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Projet Go extrait et détecté : $projectDir"
+          Get-ChildItem -Path $projectDir -Force | Select-Object Name, Mode
+
+      - name: Setup Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Vérifier les sources et exécuter les tests Go
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-Location $env:YB_PROJECT_DIR
+          # go mod download peut afficher qu'il n'y a aucune dépendance : ce n'est pas une erreur.
+          go mod download
+          $goFiles = @(Get-ChildItem -Path . -Recurse -File -Filter *.go | Where-Object { $_.FullName -notmatch '[\\/]vendor[\\/]' })
+          if ($goFiles.Count -eq 0) { throw "Aucun fichier .go trouvé dans $env:YB_PROJECT_DIR" }
+
+          # Corriger automatiquement le formatage Go avant les vérifications.
+          foreach ($file in $goFiles) { gofmt -w $file.FullName }
+          $bad = @(Get-ChildItem -Path . -Recurse -File -Filter *.go | Where-Object { $_.FullName -notmatch '[\\/]vendor[\\/]' } | ForEach-Object { gofmt -l $_.FullName } | Where-Object { $_ })
+          if ($bad.Count -gt 0) { throw "Certains fichiers Go restent non formatés : $($bad -join ', ')" }
+
+          go vet ./...
+          go test -count=1 -v ./...
+
+      - name: Calculer automatiquement versionCode et versionName
+        shell: pwsh
+        run: |
+          Set-Location $env:YB_PROJECT_DIR
+          $baseUrl = $env:YBVPN_API_URL.TrimEnd("/")
+          $remoteVc = 0
+          try {
+            $resp = Invoke-RestMethod -Uri "$baseUrl/api/app/latest?platform=windows&versionCode=0" -TimeoutSec 15
+            if ($resp.versionCode) { $remoteVc = [int]$resp.versionCode }
+          } catch {}
+          $runVc = 200 + [int]$env:GITHUB_RUN_NUMBER
+          $vc = [Math]::Max($remoteVc + 1, $runVc)
+          $vn = "${{ github.event.inputs.version_name }}"
+          if ([string]::IsNullOrWhiteSpace($vn)) {
+            $vn = "2.0.$env:GITHUB_RUN_NUMBER"
+          }
+          "YBVPN_VERSION_CODE=$vc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "YBVPN_VERSION_NAME=$vn" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Version calculée : v$vn (build $vc)"
+
+      - name: Installer go-winres (icône & métadonnées Windows)
+        shell: pwsh
+        run: |
+          go install github.com/tc-hib/go-winres@v0.3.3
+
+      - name: Compiler UN SEUL exécutable autonome (.exe) avec Xray-core intégré
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-Location $env:YB_PROJECT_DIR
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+
+          $targets = @(
+            @{ Arch = "amd64"; Label = "x64"; XrayAsset = "Xray-windows-64.zip" }
+          )
+          if ("${{ github.event.inputs.build_all_arches }}" -eq "true") {
+            $targets += @(
+              @{ Arch = "386";   Label = "x86";   XrayAsset = "Xray-windows-32.zip" },
+              @{ Arch = "arm64"; Label = "arm64"; XrayAsset = "Xray-windows-arm64-v8a.zip" }
+            )
+          }
+
+          # Préparation de la version 4 chiffres pour winres.json
+          $vParts = $env:YBVPN_VERSION_NAME.Split(".")
+          $v0 = if ($vParts.Length -ge 1 -and $vParts[0]) { $vParts[0] } else { "2" }
+          $v1 = if ($vParts.Length -ge 2 -and $vParts[1]) { $vParts[1] } else { "0" }
+          $v2 = if ($vParts.Length -ge 3 -and $vParts[2]) { $vParts[2] } else { "0" }
+          $v4 = "$v0.$v1.$v2.0"
+
+          # Wintun officiel : le pilote DLL est embarqué dans l'EXE et extrait au lancement.
+          $wintunZip = Join-Path $env:RUNNER_TEMP "wintun-0.14.1.zip"
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $wintunZip
+          $wintunRoot = Join-Path $env:RUNNER_TEMP "wintun-0.14.1"
+          if (Test-Path $wintunRoot) { Remove-Item -Recurse -Force $wintunRoot }
+          $wintunExpectedSha = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+          $wintunActualSha = (Get-FileHash -Path $wintunZip -Algorithm SHA256).Hash.ToLower()
+          if ($wintunActualSha -ne $wintunExpectedSha) { throw "SHA-256 Wintun invalide : $wintunActualSha" }
+          Expand-Archive -LiteralPath $wintunZip -DestinationPath $wintunRoot -Force
+
+          foreach ($t in $targets) {
+            Write-Host "=== Build $($t.Label) ($($t.Arch)) ==="
+
+            # 1. Télécharger Xray-core officiel + vérifier SHA-256 (.dgst)
+            $zipUrl = "https://github.com/XTLS/Xray-core/releases/download/$($env:XRAY_VERSION)/$($t.XrayAsset)"
+            $dgstUrl = "$zipUrl.dgst"
+            $tmpZip = Join-Path $env:RUNNER_TEMP $t.XrayAsset
+            $tmpDgst = "$tmpZip.dgst"
+            Invoke-WebRequest -Uri $zipUrl -OutFile $tmpZip
+            Invoke-WebRequest -Uri $dgstUrl -OutFile $tmpDgst
+
+            $dgstText = Get-Content $tmpDgst -Raw
+            if ($dgstText -match 'SHA2-256=\s*([0-9a-fA-F]{64})') {
+              $expectedZipSha = $Matches[1].ToLower()
+              $actualZipSha = (Get-FileHash -Path $tmpZip -Algorithm SHA256).Hash.ToLower()
+              if ($actualZipSha -ne $expectedZipSha) {
+                throw "SHA-256 invalide pour $($t.XrayAsset)"
+              }
+            } else {
+              throw "Empreinte SHA-256 introuvable dans $dgstUrl"
+            }
+
+            $xrayStage = Join-Path $env:RUNNER_TEMP ("xray-" + $t.Label)
+            if (Test-Path $xrayStage) { Remove-Item -Recurse -Force $xrayStage }
+            Expand-Archive -Path $tmpZip -DestinationPath $xrayStage -Force
+
+            # 2. Copier xray.exe dans ./embedded/ pour l'embarquer via //go:embed dans L'UNIQUE .exe
+            New-Item -ItemType Directory -Force -Path "embedded" | Out-Null
+            Copy-Item (Join-Path $xrayStage "xray.exe") "embedded\xray.exe" -Force
+            $xrayExeSha = (Get-FileHash -Path "embedded\xray.exe" -Algorithm SHA256).Hash.ToLower()
+            Write-Host "xray.exe ($($t.Label)) SHA-256 : $xrayExeSha"
+
+            $embedLines = @(
+              '//go:build embedxray',
+              '',
+              'package main',
+              '',
+              'import _ "embed"',
+              '',
+              '//go:embed embedded/xray.exe',
+              'var embeddedXrayBytes []byte',
+              '',
+              'var (',
+              '	hasEmbeddedXray     = true',
+              "	embeddedXraySHA256  = `"$xrayExeSha`"",
+              "	embeddedXrayVersion = `"$($env:XRAY_VERSION)`"",
+              ')'
+            )
+            [System.IO.File]::WriteAllLines((Join-Path (Get-Location) "xray_embed_gen.go"), $embedLines, (New-Object System.Text.UTF8Encoding($false)))
+
+            # 3. Construire tun2socks pour la même architecture et embarquer son DLL Wintun.
+            $tunBinDir = Join-Path $env:RUNNER_TEMP ("tun2socks-bin-" + $t.Label)
+            New-Item -ItemType Directory -Force -Path $tunBinDir | Out-Null
+            $env:GOBIN = $tunBinDir
+            $env:GOOS = "windows"
+            $env:GOARCH = $t.Arch
+            $env:CGO_ENABLED = "0"
+            go install github.com/xjasonlyu/tun2socks/v2@v2.4.1
+            $tunExe = Join-Path $tunBinDir "tun2socks.exe"
+            if (!(Test-Path $tunExe)) { throw "tun2socks.exe introuvable après compilation ($($t.Label))" }
+            $wintunArch = if ($t.Arch -eq "386") { "x86" } else { $t.Arch }
+            $wintunDll = Join-Path $wintunRoot (Join-Path "wintun\bin" (Join-Path $wintunArch "wintun.dll"))
+            $wintunLicense = Join-Path $wintunRoot "wintun\LICENSE.txt"
+            if (!(Test-Path $wintunDll)) { throw "wintun.dll introuvable pour $wintunArch : $wintunDll" }
+            if (!(Test-Path $wintunLicense)) { throw "Licence Wintun introuvable dans l'archive officielle" }
+            New-Item -ItemType Directory -Force -Path "embedded" | Out-Null
+            Copy-Item $tunExe "embedded\tun2socks.exe" -Force
+            Copy-Item $wintunDll "embedded\wintun.dll" -Force
+            Copy-Item $wintunLicense "embedded\wintun-license.txt" -Force
+            $tunEmbedLines = @(
+              '//go:build embedtun',
+              '',
+              'package main',
+              '',
+              'import _ "embed"',
+              '',
+              '//go:embed embedded/tun2socks.exe',
+              'var embeddedTun2Socks []byte',
+              '',
+              '//go:embed embedded/wintun.dll',
+              'var embeddedWintunDLL []byte',
+              '',
+              '//go:embed embedded/wintun-license.txt',
+              'var embeddedWintunLicense []byte'
+            )
+            [System.IO.File]::WriteAllLines((Join-Path (Get-Location) "tun_embed_gen.go"), $tunEmbedLines, (New-Object System.Text.UTF8Encoding($false)))
+
+            # 4. Ressources Windows (icône + manifeste + version) si winres/ existe
+            Remove-Item -Force -ErrorAction SilentlyContinue "rsrc_windows_*.syso"
+            if (Test-Path "winres\winres.json") {
+              $wrDir = Join-Path $env:RUNNER_TEMP ("winres-" + $t.Label)
+              if (Test-Path $wrDir) { Remove-Item -Recurse -Force $wrDir }
+              Copy-Item -Recurse "winres" $wrDir
+              $wrJson = (Get-Content (Join-Path $wrDir "winres.json") -Raw).Replace("__VERSION4__", $v4)
+              Set-Content -Path (Join-Path $wrDir "winres.json") -Value $wrJson -Encoding utf8
+              go-winres make --in $wrDir --arch $t.Arch --out rsrc
+            }
+
+            # 5. Compilation du FICHIER UNIQUE autonome (Xray + TUN + Wintun intégrés)
+            $outExe = Join-Path "dist" "YoungBoyVPN-$($t.Label).exe"
+            $env:GOOS = "windows"
+            $env:GOARCH = $t.Arch
+            $env:CGO_ENABLED = "0"
+            $ldflags = "-s -w -H=windowsgui -X main.DefaultAPIURL=$($env:YBVPN_API_URL) -X main.VersionName=$($env:YBVPN_VERSION_NAME) -X main.VersionCode=$($env:YBVPN_VERSION_CODE) -X main.AppArch=$($t.Arch)"
+            go build -tags "embedxray embedtun" -trimpath -ldflags $ldflags -o $outExe .
+
+            # Nettoyage fichiers générés temporaires
+            Remove-Item -Force -ErrorAction SilentlyContinue "xray_embed_gen.go"
+            Remove-Item -Force -ErrorAction SilentlyContinue "tun_embed_gen.go"
+            Remove-Item -Force -ErrorAction SilentlyContinue "rsrc_windows_*.syso"
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "embedded"
+
+            $sizeMb = [Math]::Round((Get-Item $outExe).Length / 1MB, 1)
+            Write-Host "OK -> $outExe ($sizeMb Mo, autonome : Xray + tun2socks + Wintun)"
+          }
+
+          Get-ChildItem "dist\*.exe" | ForEach-Object {
+            $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          } | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Publier l'exécutable unique (.exe) en artifact GitHub
+        uses: actions/upload-artifact@v4
+        with:
+          name: YoungBoyVPN-Windows-Standalone-EXE
+          path: |
+            ${{ env.YB_PROJECT_DIR }}/dist/*.exe
+            ${{ env.YB_PROJECT_DIR }}/dist/SHA256SUMS.txt
+          retention-days: 30
