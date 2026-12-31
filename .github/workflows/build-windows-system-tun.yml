@@ -229,7 +229,7 @@ jobs:
             $env:GOOS = "windows"
             $env:GOARCH = $t.Arch
             $env:CGO_ENABLED = "0"
-            go install github.com/xjasonlyu/tun2socks/v2@v2.4.1
+            go install github.com/xjasonlyu/tun2socks/v2@v2.7.0
             $tunExe = Join-Path $tunBinDir "tun2socks.exe"
             if (!(Test-Path $tunExe)) { throw "tun2socks.exe introuvable après compilation ($($t.Label))" }
             $wintunArch = if ($t.Arch -eq "386") { "x86" } else { $t.Arch }
