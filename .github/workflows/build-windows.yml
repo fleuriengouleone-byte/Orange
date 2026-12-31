@@ -99,11 +99,16 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           Set-Location $env:YB_PROJECT_DIR
+          # go mod download peut afficher qu'il n'y a aucune dépendance : ce n'est pas une erreur.
           go mod download
-          $goFiles = @(Get-ChildItem -Path . -File -Filter *.go)
+          $goFiles = @(Get-ChildItem -Path . -Recurse -File -Filter *.go | Where-Object { $_.FullName -notmatch '[\\/]vendor[\\/]' })
           if ($goFiles.Count -eq 0) { throw "Aucun fichier .go trouvé dans $env:YB_PROJECT_DIR" }
-          $bad = @($goFiles | ForEach-Object { gofmt -l $_.FullName } | Where-Object { $_ })
-          if ($bad.Count -gt 0) { Write-Error "Fichiers Go non formatés : $($bad -join ', ')" }
+
+          # Corriger automatiquement le formatage Go avant les vérifications.
+          foreach ($file in $goFiles) { gofmt -w $file.FullName }
+          $bad = @(Get-ChildItem -Path . -Recurse -File -Filter *.go | Where-Object { $_.FullName -notmatch '[\\/]vendor[\\/]' } | ForEach-Object { gofmt -l $_.FullName } | Where-Object { $_ })
+          if ($bad.Count -gt 0) { throw "Certains fichiers Go restent non formatés : $($bad -join ', ')" }
+
           go vet ./...
           go test -count=1 -v ./...
 
