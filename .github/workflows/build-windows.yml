@@ -5,6 +5,7 @@ on:
     branches: [ main, master ]
     paths:
       - '**/*.go'
+      - '*.zip'
       - 'go.mod'
       - 'go.sum'
       - 'ui/**'
@@ -51,6 +52,43 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Sélectionner le ZIP à la racine et extraire le projet Go
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $repo = $env:GITHUB_WORKSPACE
+
+          # Le ZIP doit être placé directement à la racine du dépôt GitHub.
+          $zipFiles = @(Get-ChildItem -Path $repo -File -Filter "*.zip")
+          if ($zipFiles.Count -eq 0) {
+            throw "Aucun fichier ZIP trouvé à la racine du dépôt. Ajoute l'archive du projet à côté du dossier .github."
+          }
+          if ($zipFiles.Count -gt 1) {
+            $preferred = @($zipFiles | Where-Object { $_.Name -like "ybapp-windows-kratos-v2*.zip" })
+            if ($preferred.Count -eq 1) {
+              $zipFile = $preferred[0]
+            } else {
+              throw "Plusieurs ZIP sont présents à la racine. Garde un seul ZIP du projet ou nomme l'archive ybapp-windows-kratos-v2.zip."
+            }
+          } else {
+            $zipFile = $zipFiles[0]
+          }
+          Write-Host "Archive sélectionnée : $($zipFile.FullName)"
+
+          $extractDir = Join-Path $repo "_ybvpn_source"
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+          New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+          Expand-Archive -LiteralPath $zipFile.FullName -DestinationPath $extractDir -Force
+
+          $modules = @(Get-ChildItem -Path $extractDir -Filter "go.mod" -File -Recurse | Where-Object { $_.FullName -notmatch '[\\/]vendor[\\/]' } | Sort-Object { $_.FullName.Length })
+          if ($modules.Count -eq 0) {
+            throw "Le ZIP $($zipFile.Name) ne contient aucun go.mod. Vérifie le contenu de l'archive."
+          }
+          $projectDir = Split-Path -Parent $modules[0].FullName
+          "YB_PROJECT_DIR=$projectDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Projet Go extrait et détecté : $projectDir"
+          Get-ChildItem -Path $projectDir -Force | Select-Object Name, Mode
+
       - name: Setup Go 1.23
         uses: actions/setup-go@v5
         with:
@@ -60,15 +98,19 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          Set-Location $env:YB_PROJECT_DIR
           go mod download
-          $bad = gofmt -l *.go
-          if ($bad) { Write-Error "Fichiers Go non formatés : $bad" }
+          $goFiles = @(Get-ChildItem -Path . -File -Filter *.go)
+          if ($goFiles.Count -eq 0) { throw "Aucun fichier .go trouvé dans $env:YB_PROJECT_DIR" }
+          $bad = @($goFiles | ForEach-Object { gofmt -l $_.FullName } | Where-Object { $_ })
+          if ($bad.Count -gt 0) { Write-Error "Fichiers Go non formatés : $($bad -join ', ')" }
           go vet ./...
           go test -count=1 -v ./...
 
       - name: Calculer automatiquement versionCode et versionName
         shell: pwsh
         run: |
+          Set-Location $env:YB_PROJECT_DIR
           $baseUrl = $env:YBVPN_API_URL.TrimEnd("/")
           $remoteVc = 0
           try {
@@ -94,6 +136,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          Set-Location $env:YB_PROJECT_DIR
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
 
           $targets = @(
@@ -202,6 +245,6 @@ jobs:
         with:
           name: YoungBoyVPN-Windows-Standalone-EXE
           path: |
-            dist/*.exe
-            dist/SHA256SUMS.txt
+            ${{ env.YB_PROJECT_DIR }}/dist/*.exe
+            ${{ env.YB_PROJECT_DIR }}/dist/SHA256SUMS.txt
           retention-days: 30
